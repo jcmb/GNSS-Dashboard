@@ -1158,10 +1158,10 @@ _EMAIL_PASSING_RESULTS = frozenset({
 })
 
 
-def _email_log(DB, message):
-    """Email recovery diagnostics: ERROR so they show with default logger level."""
+def _email_log(DB, message, level=logging.INFO):
+    """Email diagnostics. INFO by default (visible with -v); pass WARNING/ERROR for real problems."""
     line = DB.Address + ":" + str(DB.Port) + " " + message
-    logger.error(line)
+    logger.log(level, line)
     return line
 
 
@@ -1288,6 +1288,7 @@ def _recover_email_status(DB, HTTP, root, smtp_to):
             "Email recovery gave up after {} attempt(s): {}".format(
                 attempt, _email_snapshot(last_root)
             ),
+            level=logging.WARNING,
         )
     )
     return last_root, notes
@@ -1302,7 +1303,7 @@ def check_email(GNSS_ID, DB, HTTP):
         Email_Valid = False
         detail = fetch_err or HTTP.last_error or "unknown"
         Message = "Could not determine Email (http={}, {})\n".format(result, detail)
-        _email_log(DB, Message.strip())
+        _email_log(DB, Message.strip(), level=logging.ERROR)
         return(Email_Valid, Message)
 
     Email_Valid = True
@@ -1313,7 +1314,7 @@ def check_email(GNSS_ID, DB, HTTP):
         Email_Enabled = False
 
     initial = "Email initial: {}".format(_email_snapshot(root, result))
-    _email_log(DB, initial)
+    _email_log(DB, initial, level=logging.INFO)
 
     if not (Email_Enabled == DB.Email_Enabled):
         Email_Valid = False
