@@ -111,6 +111,15 @@ sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py <GNSS_ID>
 sudo usermod -aG nagios "$USER"
 ```
 
+For troubleshooting slow or failing checks, run with verbose logging on stderr (`-v` = INFO with per-check and HTTP timings; `-vv` = DEBUG):
+
+```bash
+sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -v <GNSS_ID>
+sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -vv <GNSS_ID>
+```
+
+Nagios still calls the script with only the GNSS id (no `-v`), so production output stays quiet.
+
 `Status_Update.py` closes the DB while polling receivers and writes STATUS once at the end. If you still see lock contention under heavy Nagios parallelism, consider serializing checks.
 
 ## Web UI
