@@ -18,6 +18,7 @@
       Address TEXT,
       Port INTEGER,
       UseHTTPS BOOLEAN,
+      VerifyTLS BOOLEAN,
       Reciever_Type TEXT,
       Password TEXT,
       Pos_Type TEXT,

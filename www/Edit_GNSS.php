@@ -58,6 +58,9 @@ else {
          'RadioWirelessMode' => 'INTEGER',
          'RadioActiveChanSpacing' => 'NUMERIC',
          'UseHTTPS' => 'BOOLEAN',
+         'VerifyTLS' => 'BOOLEAN',
+         'Serial_Number' => 'TEXT',
+         'RefStationName' => 'TEXT'
       );
       foreach ($columns as $name => $type) {
          if (!isset($existing[$name])) {
@@ -160,6 +163,7 @@ else {
    $radio_wireless_mode = (!empty($row) && $row["RadioWirelessMode"] !== null && $row["RadioWirelessMode"] !== "") ? $row["RadioWirelessMode"] : "0";
    $radio_active_chan_spacing = (!empty($row) && $row["RadioActiveChanSpacing"] !== null && $row["RadioActiveChanSpacing"] !== "") ? $row["RadioActiveChanSpacing"] : "12.5";
    $use_https = (!empty($row) && gnss_use_https_enabled($row["UseHTTPS"]));
+   $verify_tls = (!empty($row) && gnss_verify_tls_enabled(isset($row["VerifyTLS"]) ? $row["VerifyTLS"] : false));
    $receiver_port = (!empty($row) && $row["Port"] !== null && $row["Port"] !== "") ? $row["Port"] : "80";
    $receiver_address = (!empty($row) && !empty($row["Address"])) ? $row["Address"] : "";
    $receiver_url = gnss_receiver_url($receiver_address, $receiver_port, $use_https);
@@ -230,6 +234,13 @@ Port:
 HTTPS:
 </td><td>
 <input name="UseHTTPS" id="UseHTTPS" type="checkbox" <?php echo ($use_https?"checked":""); ?>/>
+</td></tr>
+
+<tr class="verify-tls-field"><td>
+Verify TLS:
+</td><td>
+<input name="VerifyTLS" id="VerifyTLS" type="checkbox" <?php echo ($verify_tls?"checked":""); ?>/>
+<span style="margin-left:0.5em;color:#666;">Validate the receiver certificate (leave unchecked for self-signed)</span>
 </td></tr>
 
 <tr><td>
@@ -635,8 +646,17 @@ $(function() {
          $("#receiver-link").hide();
       }
    }
+   function updateVerifyTlsField() {
+      var httpsOn = $("#UseHTTPS").is(":checked");
+      $(".verify-tls-field").toggle(httpsOn);
+      if (!httpsOn) {
+         $("#VerifyTLS").prop("checked", false);
+      }
+   }
    $("#Address, #Port, #UseHTTPS").on("input change", updateReceiverLink);
+   $("#UseHTTPS").on("change", updateVerifyTlsField);
    updateReceiverLink();
+   updateVerifyTlsField();
 
    var link = $("#receiver-link");
    if (link.is(":visible") && link.attr("href") && link.attr("href") !== "#") {

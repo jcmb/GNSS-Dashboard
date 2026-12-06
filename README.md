@@ -136,7 +136,8 @@ All pages require `User_ID` in the query string (from sign-in).
 
 Notable radio and connectivity fields:
 
-- **HTTPS** — use `https://` when opening the receiver link and during status checks (`verify=False` for self-signed certs).
+- **HTTPS** — use `https://` when opening the receiver link and during status checks.
+- **Verify TLS** — when HTTPS is enabled, optionally validate the receiver certificate (off by default for self-signed certs; suppresses `InsecureRequestWarning` when off).
 - **Radio Band** — `900 MHz` or `450 MHz` (not combo).
 - **Radio On** — when off, status checks only verify on/off state; frequency, wireless mode, and other radio fields are not compared.
 - **450 MHz** — frequency, active channel spacing (12.5 / 25 kHz), wireless mode.

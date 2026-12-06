@@ -16,6 +16,8 @@ import os.path
 import stat
 #import base64
 import requests
+import urllib3
+from urllib3.exceptions import InsecureRequestWarning
 import datetime
 import time
 import logging
@@ -57,7 +59,14 @@ else:
     # Assuming databaseFile() is defined in that file.
     pass
 
-from gnss_security import decrypt_receiver_password, receiver_login_locked, ensure_gnss_https_column, receiver_url, receiver_scheme
+from gnss_security import (
+    decrypt_receiver_password,
+    receiver_login_locked,
+    ensure_gnss_https_column,
+    receiver_url,
+    receiver_scheme,
+    gnss_verify_tls_enabled,
+)
 from radio_config import (
     ensure_gnss_radio_columns,
     radio_modes_match,
@@ -301,6 +310,10 @@ class DB_Class:
         self.Address = row["Address"]
         self.Port = row["Port"]
         self.UseHTTPS = row["UseHTTPS"] == 1 if row["UseHTTPS"] is not None else False
+        try:
+            self.VerifyTLS = gnss_verify_tls_enabled(row["VerifyTLS"])
+        except (KeyError, IndexError, TypeError):
+            self.VerifyTLS = False
         self.User_ID = row["User_ID"]
         self.name = row["name"]
         self.Firmware = row["Firmware"]
@@ -391,30 +404,36 @@ class DB_Class:
             self.DynDNS_Enabled=False
 
 class HTTP_Class:
-    def __init__(self, Host, Port, User_Name, Password, TimeOut, use_https=False):
+    def __init__(self, Host, Port, User_Name, Password, TimeOut, use_https=False, verify_tls=False):
         self.Ses = requests.Session()
         self.Ses.auth = (User_Name, Password)
         self.Host = Host
         self.Port = Port
         self.TimeOut = TimeOut
         self.UseHTTPS = use_https
+        self.VerifyTLS = bool(verify_tls) if use_https else False
         self.Scheme = receiver_scheme(use_https)
         self.last_url = None
         self.last_error = None
         self.last_status = None
+        if self.UseHTTPS and not self.VerifyTLS:
+            urllib3.disable_warnings(InsecureRequestWarning)
 
     def url(self, url_part):
         return receiver_url(self.Host, self.Port, self.UseHTTPS, url_part)
+
+    def _tls_kwargs(self):
+        kwargs = {"timeout": self.TimeOut}
+        if self.UseHTTPS:
+            kwargs["verify"] = self.VerifyTLS
+        return kwargs
 
     def get(self, url_part):
         self.last_url = self.url(url_part)
         self.last_error = None
         self.last_status = None
         try:
-            kwargs = {"timeout": self.TimeOut}
-            if self.UseHTTPS:
-                kwargs["verify"] = False
-            Response = self.Ses.get(self.last_url, **kwargs)
+            Response = self.Ses.get(self.last_url, **self._tls_kwargs())
             self.last_status = Response.status_code
             if Response.status_code != 200:
                 reply = None
@@ -432,9 +451,7 @@ class HTTP_Class:
         self.last_url = self.url(url_part)
         self.last_error = None
         self.last_status = None
-        base_kwargs = {"timeout": self.TimeOut}
-        if self.UseHTTPS:
-            base_kwargs["verify"] = False
+        base_kwargs = self._tls_kwargs()
         tmp_path = dest_path + ".tmp"
         try:
             Response = self.Ses.get(
@@ -2301,7 +2318,10 @@ def check_Auth(GNSS_ID, DB, HTTP):
     Auth = "Unknown"
     try:
         auth_url = receiver_url(Host, Port, HTTP.UseHTTPS, "/prog/show?pdopMask")
-        Response = Ses.get(auth_url, timeout=TimeOut, verify=not HTTP.UseHTTPS)
+        tls_verify = HTTP.VerifyTLS if HTTP.UseHTTPS else True
+        if HTTP.UseHTTPS and not HTTP.VerifyTLS:
+            urllib3.disable_warnings(InsecureRequestWarning)
+        Response = Ses.get(auth_url, timeout=TimeOut, verify=tls_verify)
 
         # print(Response.status_code)
         if Response.status_code == 401:
@@ -2313,7 +2333,7 @@ def check_Auth(GNSS_ID, DB, HTTP):
             if m:
                 PDOP = int(m.group(1), 10)
                 set_url = receiver_url(Host, Port, HTTP.UseHTTPS, "/prog/set?PdopMask&mask=" + str(PDOP))
-                Response = Ses.get(set_url, timeout=TimeOut, verify=not HTTP.UseHTTPS)
+                Response = Ses.get(set_url, timeout=TimeOut, verify=tls_verify)
 
                 m = re.search(r'^ERROR', Response.text)
                 if m:
@@ -2953,7 +2973,7 @@ if not DB.Enabled:
     print("OK: Host Disabled")
     sys.exit(0)
 
-HTTP = HTTP_Class(DB.Address, DB.Port, DB.User_Name, DB.Password, 10, DB.UseHTTPS)
+HTTP = HTTP_Class(DB.Address, DB.Port, DB.User_Name, DB.Password, 10, DB.UseHTTPS, DB.VerifyTLS)
 # DB.Password
 
 (locked, locked_message) = check_login_locked(args.GNSS_ID, DB, HTTP)
