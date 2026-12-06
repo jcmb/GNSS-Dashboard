@@ -152,11 +152,37 @@ else {
       $Editing=FALSE;
       }
 
+   // Live STATUS values for "Use Current" on auto-seeded fields.
+   $status_current = array(
+      "Serial_Number" => "",
+      "Ref_Name" => "",
+      "RefStationName" => "",
+   );
+   if (!empty($Editing) && empty($DUP) && !empty($gnss_id) && !empty($db)) {
+      $status_stmt = $db->prepare('SELECT Serial_Number, Ref_Name, RefStationName FROM STATUS WHERE id=?');
+      if ($status_stmt) {
+         $status_stmt->bindValue(1, $gnss_id, SQLITE3_INTEGER);
+         $status_result = $status_stmt->execute();
+         if ($status_result) {
+            $status_row = $status_result->fetchArray(SQLITE3_ASSOC);
+            if ($status_row) {
+               foreach ($status_current as $key => $unused) {
+                  if (isset($status_row[$key]) && $status_row[$key] !== null && strval($status_row[$key]) !== "") {
+                     $status_current[$key] = strval($status_row[$key]);
+                  }
+               }
+            }
+         }
+      }
+   }
+
    $radio_wireless_modes = gnss_radio_wireless_modes();
    $radio_wireless_xml_names = gnss_radio_wireless_mode_xml_names();
+   $combo_receiver_types = array("191", "193", "329"); // R750-2, MPS566-2, R780-2
+   $receiver_type_value = (!empty($row) && !empty($row["Reciever_Type"])) ? (string)$row["Reciever_Type"] : "";
    $radio_band = (!empty($row) && !empty($row["RadioBand"])) ? $row["RadioBand"] : "900";
-   if ($radio_band === "combo") {
-      $radio_band = "900";
+   if (in_array($receiver_type_value, $combo_receiver_types, true)) {
+      $radio_band = "combo";
    }
    $radio_network_number = (!empty($row) && $row["RadioNetworkNumber"] !== null && $row["RadioNetworkNumber"] !== "") ? $row["RadioNetworkNumber"] : "1";
    $radio_frequency = (!empty($row) && $row["RadioFrequency"] !== null && $row["RadioFrequency"] !== "") ? $row["RadioFrequency"] : "450.000";
@@ -290,13 +316,33 @@ Receiver:
 <tr><td>
 Admin password:
 </td><td>
-<input name="Password" type="password" value="" autocomplete="new-password" placeholder="<?php echo ($Editing && !$DUP) ? 'Leave blank to keep current password' : 'Receiver admin password'; ?>"/>
+<input name="Password" type="text" value="<?php echo ($Editing && !empty($row["Password"])) ? h(gnss_display_receiver_password($row["Password"])) : ''; ?>" autocomplete="off" placeholder="Receiver admin password"/>
+</td></tr>
+
+<tr><td>
+Serial Number:
+</td><td>
+<input name="Serial_Number" id="Serial_Number" type="text" value="<?php echo ($Editing && isset($row["Serial_Number"])) ? h($row["Serial_Number"]) : ''; ?>" placeholder="Blank = set on first successful check"/>
+<?php if ($status_current["Serial_Number"] !== "") { ?>
+<button type="button" onclick="document.getElementById('Serial_Number').value=<?php echo htmlspecialchars(json_encode($status_current['Serial_Number']), ENT_QUOTES, 'UTF-8'); ?>">Use Current</button>
+<span><?php echo h($status_current["Serial_Number"]); ?></span>
+<?php } ?>
 </td></tr>
 
 <tr><td>
 Position Type:
 </td><td>
 <input name="Pos_Type" type="text" value="<?php echo $row["Pos_Type"]?$row["Pos_Type"]:"RTK" ?>"/>
+</td></tr>
+
+<tr><td>
+RTK Ref:
+</td><td>
+<input name="RefStationName" id="RefStationName" type="text" size="20" maxlength="16" value="<?php echo ($Editing && isset($row["RefStationName"])) ? h($row["RefStationName"]) : ""; ?>" placeholder="Blank = set on first successful RTK check"/>
+<?php if ($status_current["RefStationName"] !== "") { ?>
+<button type="button" onclick="document.getElementById('RefStationName').value=<?php echo htmlspecialchars(json_encode($status_current['RefStationName']), ENT_QUOTES, 'UTF-8'); ?>">Use Current</button>
+<span><?php echo h($status_current["RefStationName"]); ?></span>
+<?php } ?>
 </td></tr>
 
 <tr><td>
@@ -438,7 +484,11 @@ BottomOfReceiverWnoAntennas
 <tr><td>
 Point Name:
 </td><td>
-<input name="Ref_Name" type="text" size="20" maxlength="16" value="<?php echo $row["Ref_Name"]?$row["Ref_Name"]:"Pt Name" ?>"/>
+<input name="Ref_Name" id="Ref_Name" type="text" size="20" maxlength="16" value="<?php echo ($Editing && isset($row["Ref_Name"])) ? h($row["Ref_Name"]) : ""; ?>" placeholder="Blank = set on first successful check"/>
+<?php if ($status_current["Ref_Name"] !== "") { ?>
+<button type="button" onclick="document.getElementById('Ref_Name').value=<?php echo htmlspecialchars(json_encode($status_current['Ref_Name']), ENT_QUOTES, 'UTF-8'); ?>">Use Current</button>
+<span><?php echo h($status_current["Ref_Name"]); ?></span>
+<?php } ?>
 </td></tr>
 
 <tr><td>
@@ -578,6 +628,7 @@ Radio Band:
 <select required name="RadioBand" id="RadioBand">
   <option value="900" <?php echo ($radio_band=="900"?"selected":""); echo ($Editing?"":"selected") ?>>900 MHz</option>
   <option value="450" <?php echo ($radio_band=="450"?"selected":""); ?>>450 MHz</option>
+  <option value="combo" <?php echo ($radio_band=="combo"?"selected":""); ?>>450/900 Combo</option>
 </select>
 </td></tr>
 
@@ -663,13 +714,36 @@ $(function() {
       link.focus();
    }
 
+   var comboReceiverTypes = {"191": true, "193": true, "329": true};
    function updateRadioBandFields() {
       var band = $("#RadioBand").val();
-      $(".radio-900-field").toggle(band === "900");
-      $(".radio-450-field").toggle(band === "450");
+      $(".radio-900-field").toggle(band === "900" || band === "combo");
+      $(".radio-450-field").toggle(band === "450" || band === "combo");
    }
-   $("#RadioBand").on("change", updateRadioBandFields);
-   updateRadioBandFields();
+   function syncRadioBandForReceiverType() {
+      var rx = $("select[name=Receiver_Type]").val();
+      if (comboReceiverTypes[rx]) {
+         $("#RadioBand").val("combo");
+      } else if ($("#RadioBand").val() === "combo") {
+         $("#RadioBand").val("900");
+      }
+      updateRadioBandFields();
+   }
+   $("#RadioBand").on("change", function() {
+      var rx = $("select[name=Receiver_Type]").val();
+      if (comboReceiverTypes[rx] && $("#RadioBand").val() !== "combo") {
+         $("#RadioBand").val("combo");
+      }
+      updateRadioBandFields();
+   });
+   $("select[name=Receiver_Type]").on("change", syncRadioBandForReceiverType);
+   $("form[name=input]").on("submit", function() {
+      var rx = $("select[name=Receiver_Type]").val();
+      if (comboReceiverTypes[rx]) {
+         $("#RadioBand").val("combo");
+      }
+   });
+   syncRadioBandForReceiverType();
 });
 </script>
 

@@ -112,9 +112,12 @@ from radio_config import (
     wireless_mode_display_name,
     wireless_mode_long_matches,
     xml_find_text,
-    channel_spacing_matches,
     radio_summary_root,
     detect_active_radio_band,
+    receiver_expects_combo_radio,
+    radio_instance_count,
+    COMBO_RADIO_INSTANCE_COUNT,
+    pos_type_expects_rtk,
 )
 
 class _StatusBufferCursor:
@@ -131,6 +134,22 @@ class _StatusBufferCursor:
         else:
             params = tuple(params)
         self.owner._buffer_status_sql(sql, params)
+
+
+class _GnssBufferCursor:
+    """Intercepts GNSS SQL and stores column values in memory while DB is closed."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def execute(self, sql, params=None):
+        if params is None:
+            params = ()
+        elif not isinstance(params, (list, tuple)):
+            params = (params,)
+        else:
+            params = tuple(params)
+        self.owner._buffer_gnss_sql(sql, params)
 
 
 class _CommitNopConnection:
@@ -168,6 +187,7 @@ class DB_Class:
         self._real_conn = None
         self._status_buffering = False
         self.status_buf = {}
+        self.gnss_buf = {}
         self._status_schema = []
 
     def open(self):
@@ -191,6 +211,40 @@ class DB_Class:
             "ALTER TABLE STATUS ADD COLUMN SysLog_Length INTEGER",
             "ALTER TABLE STATUS ADD COLUMN SysLog_Length_Changed TEXT",
             "ALTER TABLE STATUS ADD COLUMN SysLog_Valid BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_OnOff TEXT",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_Mode TEXT",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_Band TEXT",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_NetworkNumber INTEGER",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_Frequency NUMERIC",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_WirelessMode TEXT",
+            "ALTER TABLE STATUS ADD COLUMN Radio_Live_ChanSpacing NUMERIC",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_1_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_1_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_2_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_2_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_3_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Client_3_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_1_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_1_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_1_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_2_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_2_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_2_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_3_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_3_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Server_3_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_1_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_1_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_1_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_2_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_2_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_2_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_3_Live_Enabled BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_3_Live_Mount TEXT",
+            "ALTER TABLE STATUS ADD COLUMN NTRIP_Caster_3_Live_Format TEXT",
+            "ALTER TABLE STATUS ADD COLUMN Serial_Valid BOOLEAN",
+            "ALTER TABLE STATUS ADD COLUMN RefStationName TEXT",
+            "ALTER TABLE STATUS ADD COLUMN RefStationName_Valid BOOLEAN",
         ):
             try:
                 self._real_conn.execute(ddl)
@@ -216,11 +270,13 @@ class DB_Class:
         self.Prev_SysLog_Length_Changed = row["SysLog_Length_Changed"]
 
     def begin_status_batch(self):
-        """Buffer STATUS writes in memory; release the DB during HTTP checks."""
+        """Buffer STATUS/GNSS writes in memory; release the DB during HTTP checks."""
         self._status_buffering = True
         self.status_buf = {}
+        self.gnss_buf = {}
         self._status_schema = []
         self.STATUS = _StatusBufferCursor(self)
+        self.GNSS = _GnssBufferCursor(self)
         if self._real_conn is not None:
             self._real_conn.close()
             self._real_conn = None
@@ -272,9 +328,41 @@ class DB_Class:
 
         logger.warning(self.Address + " unbuffered STATUS SQL: " + sql_n)
 
+    def _buffer_gnss_sql(self, sql, params):
+        sql_n = " ".join(str(sql).split())
+        upper = sql_n.upper()
+
+        if "UPDATE GNSS SET" in upper:
+            set_part = re.split(r"\sWHERE\s", sql_n, maxsplit=1, flags=re.I)[0]
+            set_part = re.sub(r"^\s*UPDATE\s+GNSS\s+SET\s+", "", set_part, flags=re.I)
+            param_i = 0
+            for assign in set_part.split(","):
+                assign = assign.strip()
+                if "=" not in assign:
+                    continue
+                col, expr = assign.split("=", 1)
+                col = col.strip()
+                expr = expr.strip()
+                if expr == "?":
+                    self.gnss_buf[col] = params[param_i]
+                    param_i += 1
+                else:
+                    try:
+                        self.gnss_buf[col] = int(expr)
+                    except ValueError:
+                        self.gnss_buf[col] = expr.strip("'\"")
+            return
+
+        logger.warning(self.Address + " unbuffered GNSS SQL: " + sql_n)
+
     def flush_status_batch(self):
-        """Write buffered STATUS fields in one UPSERT, then close the connection."""
-        if not self._status_buffering and not self.status_buf and not self._status_schema:
+        """Write buffered STATUS/GNSS fields, then close the connection."""
+        if (
+            not self._status_buffering
+            and not self.status_buf
+            and not self.gnss_buf
+            and not self._status_schema
+        ):
             return
 
         try:
@@ -289,6 +377,16 @@ class DB_Class:
                 except sqlite3.OperationalError as err:
                     if "duplicate column name" not in str(err).lower():
                         raise
+
+            gnss_fields = dict(self.gnss_buf)
+            if gnss_fields:
+                sets = ",".join("{0}=?".format(c) for c in gnss_fields.keys())
+                vals = [gnss_fields[c] for c in gnss_fields.keys()] + [self.GNSS_ID]
+                conn.execute(
+                    "UPDATE GNSS SET {sets} WHERE id=?".format(sets=sets),
+                    vals,
+                )
+                conn.commit()
 
             fields = dict(self.status_buf)
             if fields:
@@ -308,6 +406,7 @@ class DB_Class:
                 conn.commit()
         finally:
             self.status_buf = {}
+            self.gnss_buf = {}
             self._status_schema = []
             self._status_buffering = False
             if self._real_conn is not None:
@@ -315,6 +414,7 @@ class DB_Class:
                 self._real_conn = None
             self.conn = None
             self.STATUS = None
+            self.GNSS = None
 
     def read_Firmware_configuration(self):
         query = 'SELECT * FROM Firmware'
@@ -355,6 +455,14 @@ class DB_Class:
         self.name = row["name"]
         self.Firmware = row["Firmware"]
         self.Reciever_Type = row["Reciever_Type"]
+        try:
+            self.Serial_Number = row["Serial_Number"]
+        except (KeyError, IndexError):
+            self.Serial_Number = None
+        try:
+            self.Expected_RefStationName = row["RefStationName"]
+        except (KeyError, IndexError):
+            self.Expected_RefStationName = None
         self.Pos_Type = row["Pos_Type"]
         self.Static = row["Static"]
         self.LowLatency = row["LowLatency"]
@@ -776,10 +884,15 @@ def check_firmware(GNSS_ID, FirmwareVersions, DB, HTTP):
     return(firmwareValid, Message)
 
 
+def _blank(value):
+    return value is None or str(value).strip() == ""
+
+
 def check_serial_and_type(GNSS_ID, DB, HTTP):
     SerialNumber = "N/A"
     rxType = "N/A"
     rxValid = False
+    serialValid = False
     Message = ""
 
     (reply, result) = HTTP.get("/prog/show?SerialNumber")
@@ -788,7 +901,7 @@ def check_serial_and_type(GNSS_ID, DB, HTTP):
     if reply:
         m = re.search(r"SerialNumber sn=(.*) *rxType='(.*),.*,(.*)'", reply)
         if m:
-            SerialNumber = m.group(1)
+            SerialNumber = m.group(1).strip()
             rxType = m.group(2)
             rxTypeName = m.group(3)
             rxValid = (DB.Reciever_Type == rxType)
@@ -798,15 +911,45 @@ def check_serial_and_type(GNSS_ID, DB, HTTP):
         else:
             m = re.search(r"SerialNumber sn=(.*)", reply)
             if m:
-                SerialNumber = m.group(1)
+                SerialNumber = m.group(1).strip()
                 rxValid = True
             else:
                 logger.warning(DB.Address + ":" + str(DB.Port) + " Could not determine serial number")
 
-    logger.debug(DB.Address + ":" + str(DB.Port) + " Serial_Number: " + str(SerialNumber) + " Reciever_Type: " + str(rxType) + " Reciever_Type_Valid: " + str(rxValid))
-    DB.STATUS.execute("UPDATE STATUS SET Serial_Number=?, Reciever_Type=?, Reciever_Type_Valid=? where id=?", (SerialNumber, rxType, rxValid, GNSS_ID))
+    if SerialNumber and SerialNumber != "N/A":
+        if _blank(DB.Serial_Number):
+            # First successful observation: store expected serial on GNSS.
+            DB.GNSS.execute(
+                "UPDATE GNSS SET Serial_Number=? WHERE id=?",
+                (SerialNumber, GNSS_ID),
+            )
+            DB.Serial_Number = SerialNumber
+            serialValid = True
+        elif str(DB.Serial_Number).strip() == SerialNumber:
+            serialValid = True
+        else:
+            serialValid = False
+            Message += "Serial Number is {}, Expected {}\n".format(
+                SerialNumber, str(DB.Serial_Number).strip()
+            )
+    else:
+        serialValid = False
+        if not Message:
+            Message = "Serial Number could not be determined\n"
+
+    logger.debug(
+        DB.Address + ":" + str(DB.Port)
+        + " Serial_Number: " + str(SerialNumber)
+        + " Reciever_Type: " + str(rxType)
+        + " Reciever_Type_Valid: " + str(rxValid)
+        + " Serial_Valid: " + str(serialValid)
+    )
+    DB.STATUS.execute(
+        "UPDATE STATUS SET Serial_Number=?, Reciever_Type=?, Reciever_Type_Valid=?, Serial_Valid=? where id=?",
+        (SerialNumber, rxType, rxValid, serialValid, GNSS_ID),
+    )
     DB.conn.commit()
-    return(rxValid, Message)
+    return (rxValid and serialValid, Message)
 
 
 
@@ -1752,7 +1895,38 @@ def parse_ntrip_status(root, target_mountpoint=None):
 
 
 
-def persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid):
+def _ntrip_live_slot(ntrip, stream_type, stream_id):
+    """Return (enabled, mount, format) for a parsed NTRIP stream slot."""
+    if not ntrip:
+        return (None, None, None)
+    slot = ntrip.get(stream_type, {}).get(stream_id)
+    if not slot:
+        return (None, None, None)
+    enabled = slot.get("enabled")
+    if enabled is None:
+        enabled = None
+    else:
+        enabled = bool(enabled)
+    mount = slot.get("mountpoint")
+    if mount is None:
+        mount = None
+    fmt = slot.get("format")
+    if fmt == "Unknown":
+        fmt = None
+    return (enabled, mount, fmt)
+
+
+def persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid, live_ntrip=None):
+    c1_en, c1_m, _ = _ntrip_live_slot(live_ntrip, "NTripClient", 30)
+    c2_en, c2_m, _ = _ntrip_live_slot(live_ntrip, "NTripClient", 37)
+    c3_en, c3_m, _ = _ntrip_live_slot(live_ntrip, "NTripClient", 38)
+    s1_en, s1_m, s1_f = _ntrip_live_slot(live_ntrip, "NTripServer", 31)
+    s2_en, s2_m, s2_f = _ntrip_live_slot(live_ntrip, "NTripServer", 39)
+    s3_en, s3_m, s3_f = _ntrip_live_slot(live_ntrip, "NTripServer", 40)
+    a1_en, a1_m, a1_f = _ntrip_live_slot(live_ntrip, "NTripCaster", 32)
+    a2_en, a2_m, a2_f = _ntrip_live_slot(live_ntrip, "NTripCaster", 33)
+    a3_en, a3_m, a3_f = _ntrip_live_slot(live_ntrip, "NTripCaster", 34)
+
     DB.STATUS.execute(
         """
             UPDATE STATUS SET
@@ -1765,7 +1939,16 @@ def persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid):
                 NTRIP_Caster_1_Enabled=?, NTRIP_Caster_1_Mount=?, NTRIP_Caster_1_Format=?,
                 NTRIP_Caster_2_Enabled=?, NTRIP_Caster_2_Mount=?, NTRIP_Caster_2_Format=?,
                 NTRIP_Caster_3_Enabled=?, NTRIP_Caster_3_Mount=?, NTRIP_Caster_3_Format=?,
-                NTRIP_Valid=?
+                NTRIP_Valid=?,
+                NTRIP_Client_1_Live_Enabled=?, NTRIP_Client_1_Live_Mount=?,
+                NTRIP_Client_2_Live_Enabled=?, NTRIP_Client_2_Live_Mount=?,
+                NTRIP_Client_3_Live_Enabled=?, NTRIP_Client_3_Live_Mount=?,
+                NTRIP_Server_1_Live_Enabled=?, NTRIP_Server_1_Live_Mount=?, NTRIP_Server_1_Live_Format=?,
+                NTRIP_Server_2_Live_Enabled=?, NTRIP_Server_2_Live_Mount=?, NTRIP_Server_2_Live_Format=?,
+                NTRIP_Server_3_Live_Enabled=?, NTRIP_Server_3_Live_Mount=?, NTRIP_Server_3_Live_Format=?,
+                NTRIP_Caster_1_Live_Enabled=?, NTRIP_Caster_1_Live_Mount=?, NTRIP_Caster_1_Live_Format=?,
+                NTRIP_Caster_2_Live_Enabled=?, NTRIP_Caster_2_Live_Mount=?, NTRIP_Caster_2_Live_Format=?,
+                NTRIP_Caster_3_Live_Enabled=?, NTRIP_Caster_3_Live_Mount=?, NTRIP_Caster_3_Live_Format=?
             WHERE id=?
         """,
         (
@@ -1794,6 +1977,30 @@ def persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid):
             DB.NTRIP_Caster_3_Mount,
             DB.NTRIP_Caster_3_Format,
             NTRIP_Valid,
+            c1_en,
+            c1_m,
+            c2_en,
+            c2_m,
+            c3_en,
+            c3_m,
+            s1_en,
+            s1_m,
+            s1_f,
+            s2_en,
+            s2_m,
+            s2_f,
+            s3_en,
+            s3_m,
+            s3_f,
+            a1_en,
+            a1_m,
+            a1_f,
+            a2_en,
+            a2_m,
+            a2_f,
+            a3_en,
+            a3_m,
+            a3_f,
             GNSS_ID,
         ),
     )
@@ -1823,6 +2030,9 @@ def check_NTRIP(GNSS_ID, DB, HTTP):
 
         NTRIP=parse_ntrip_status(root)
 #        pprint(NTRIP)
+
+        # Persist live slots even when expected-enabled checks fail below.
+        live_ntrip = NTRIP
 
         if DB.NTRIP_Caster_1_Enabled:
             if NTRIP["NTripCaster"][32]["enabled"] == False:
@@ -1942,13 +2152,13 @@ def check_NTRIP(GNSS_ID, DB, HTTP):
         #     Message += f"Client 1 Enabled is {actual_client_1_enabled}, expected {DB.NTRIP_Client_1_Enabled}\n"
         # -------------------------------
 
-        # Update the STATUS table with the expected DB configuration (or actual parsed state if preferred)
-        persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid)
+        # Expected mounts stay on STATUS NTRIP_* columns; live values on *_Live_*.
+        persist_ntrip_status(GNSS_ID, DB, NTRIP_Valid, live_ntrip)
 
     except ET.ParseError:
         NTRIP_Valid = False
         Message += "NTRIP XML reply was invalid\n"
-        persist_ntrip_status(GNSS_ID, DB, False)
+        persist_ntrip_status(GNSS_ID, DB, False, None)
 
     return (NTRIP_Valid, Message)
 
@@ -2017,164 +2227,267 @@ def check_Uptime(GNSS_ID, DB, HTTP):
         return (True, "")
 
 
+def persist_radio_live_status(
+    GNSS_ID,
+    DB,
+    Radio_Str,
+    Radio_Valid,
+    live_onoff=None,
+    live_mode=None,
+    live_band=None,
+    live_network=None,
+    live_frequency=None,
+    live_wireless=None,
+    live_spacing=None,
+):
+    DB.STATUS.execute(
+        """
+            UPDATE STATUS SET
+                Radio=?, Radio_Valid=?,
+                Radio_Live_OnOff=?, Radio_Live_Mode=?, Radio_Live_Band=?,
+                Radio_Live_NetworkNumber=?, Radio_Live_Frequency=?,
+                Radio_Live_WirelessMode=?, Radio_Live_ChanSpacing=?
+            WHERE id=?
+        """,
+        (
+            Radio_Str,
+            Radio_Valid,
+            live_onoff,
+            live_mode,
+            live_band,
+            live_network,
+            live_frequency,
+            live_wireless,
+            live_spacing,
+            GNSS_ID,
+        ),
+    )
+    DB.conn.commit()
+
+
 def check_Radio(GNSS_ID, DB, HTTP):
 
     if not DB.RadioEnabled: #If we aren't checking the radio then just leave
         return (True, "")
-
-
-        # self.RadioOnOffState=row["RadioOnOffState"]
-        # self.RadioMode=row["RadioMode"]
-
-
 
     Message = ""
 
     (reply, result) = HTTP.get("/xml/dynamic/radiosummary.xml")
     # print(reply)
 
-
     if reply == None:
         Radio_Valid = False
         Message = "Radiosummary not found. Does the unit have a radio? Or too old firmware.\n"
+        persist_radio_live_status(GNSS_ID, DB, Message.strip(), Radio_Valid)
         return (Radio_Valid, Message)
 
     root = ET.fromstring(reply)
     if root == None:
         Radio_Valid = False
         Message = "Radiosummary.xml not found. Does the unit have a radio? Or too old firmware.\n"
+        persist_radio_live_status(GNSS_ID, DB, Message.strip(), Radio_Valid)
         return (Radio_Valid, Message)
 
     root = radio_summary_root(root)
 
+    radioconfig_root = None
+    (config_reply, config_result) = HTTP.get("/xml/dynamic/radioconfig.xml")
+    if config_reply:
+        try:
+            radioconfig_root = ET.fromstring(config_reply)
+        except ET.ParseError:
+            radioconfig_root = None
+
     Radio_Valid = True
+    live_onoff = None
+    live_mode = None
+    live_band = None
+    live_network = None
+    live_frequency = None
+    live_wireless = None
+    live_spacing = None
+    radio_details = []
 
-    RadioOnOffState = root.find("RadioOnOffState")
-    radioMode = root.find("general/radioMode")
+    expects_combo = receiver_expects_combo_radio(DB.Reciever_Type)
+    expect_radio_on = bool(DB.RadioOnOffState)
 
-    if RadioOnOffState == None:
-        Message += "RadioOnOffState not found\n"
-        Radio_Valid = False
+    RadioOnOffState_node = root.find("RadioOnOffState")
+    radioMode_node = root.find("general/radioMode")
 
-    if radioMode == None:
-        Message += "radioMode not found\n"
-        Radio_Valid = False
+    if RadioOnOffState_node is not None and RadioOnOffState_node.text is not None:
+        live_onoff = RadioOnOffState_node.text
+    if radioMode_node is not None and radioMode_node.text is not None:
+        live_mode = radioMode_node.text
 
-    if Radio_Valid == True:
-        RadioOnOffState = RadioOnOffState.text
-        radioMode = radioMode.text
+    configured_band = DB.RadioBand if DB.RadioBand else "900"
+    if expects_combo:
+        configured_band = "combo"
+    live_band = configured_band
 
-        if DB.RadioOnOffState:
-            RadioOnOffState_Str = "On"
-        else:
-            RadioOnOffState_Str = "Off"
-
-        if RadioOnOffState != RadioOnOffState_Str:
-            Message += "RadioOnOffState is {}, Expected {}\n".format(RadioOnOffState, RadioOnOffState_Str)
+    # When radio checking is enabled but the radio is expected Off, only verify on/off.
+    if not expect_radio_on:
+        if live_onoff is None:
+            Message += "RadioOnOffState not found\n"
             Radio_Valid = False
-
-        radio_details = []
-        radio_band = DB.RadioBand if DB.RadioBand else "900"
-
-        if DB.RadioOnOffState:
-            if not radio_modes_match(DB.RadioMode, radioMode):
-                Message += "radioMode is {}, Expected {}\n".format(radioMode, DB.RadioMode)
+            Radio_Str = "Radio States not found"
+        else:
+            if live_onoff != "Off":
+                Message += "RadioOnOffState is {}, Expected Off\n".format(live_onoff)
+                Radio_Valid = False
+            mode_part = live_mode if live_mode is not None else "?"
+            Radio_Str = live_onoff + ":" + mode_part + ":" + configured_band
+    else:
+        instance_count = radio_instance_count(root)
+        if instance_count is None and radioconfig_root is not None:
+            instance_count = radio_instance_count(radioconfig_root)
+        if expects_combo:
+            if instance_count is None:
+                Message += "Radio instance count could not be determined; combo receivers require {} instances\n".format(
+                    COMBO_RADIO_INSTANCE_COUNT
+                )
+                Radio_Valid = False
+            elif instance_count != COMBO_RADIO_INSTANCE_COUNT:
+                Message += "Radio instance count is {}, Expected {} for combo receiver type\n".format(
+                    instance_count, COMBO_RADIO_INSTANCE_COUNT
+                )
                 Radio_Valid = False
 
-            if radio_band == "combo":
-                detected_band = detect_active_radio_band(root)
-                if detected_band is None:
-                    Message += "Could not determine active radio band from radiosummary\n"
-                    Radio_Valid = False
-                else:
-                    radio_band = detected_band
+        if RadioOnOffState_node is None:
+            Message += "RadioOnOffState not found\n"
+            Radio_Valid = False
 
-            if radio_band == "900":
-                network_number = xml_find_text(
-                    root,
-                    "type900/networkId",
-                    "type900/networkID",
-                    "general/networkID",
-                    "general/networkId",
-                    "general/networkNumber",
-                    "networkID",
-                )
-                if DB.RadioNetworkNumber is not None:
-                    if network_number is None:
-                        Message += "Radio network number could not be determined\n"
-                        Radio_Valid = False
-                    elif int(network_number) != int(DB.RadioNetworkNumber):
-                        Message += "Radio network number is {}, Expected {}\n".format(
-                            network_number, DB.RadioNetworkNumber
-                        )
-                        Radio_Valid = False
-                    else:
-                        radio_details.append("net{}".format(network_number))
-            elif radio_band == "450":
-                frequency = xml_find_text(
-                    root,
-                    "type450/curChannel",
-                    "general/currentChannel",
-                    "general/currentChannelMHz",
-                    "general/frequency",
-                    "radio450MHz/currentChannel",
-                )
-                active_chan_spacing = xml_find_text(
-                    root,
-                    "type450/activeChanSpacing",
-                )
-                wireless_mode_long = xml_find_text(
-                    root,
-                    "type450/curWirelessModeLong",
-                )
-                if DB.RadioFrequency is not None:
-                    if frequency is None:
-                        Message += "Radio frequency could not be determined\n"
-                        Radio_Valid = False
-                    elif abs(float(frequency) - float(DB.RadioFrequency)) > 0.0005:
-                        Message += "Radio frequency is {} MHz, Expected {} MHz\n".format(
-                            frequency, DB.RadioFrequency
-                        )
+        if radioMode_node is None:
+            Message += "radioMode not found\n"
+            Radio_Valid = False
+
+        if live_onoff is not None and live_mode is not None:
+            if live_onoff != "On":
+                Message += "RadioOnOffState is {}, Expected On\n".format(live_onoff)
+                Radio_Valid = False
+
+            # Read live channel fields whenever the radio reports On (for the UI).
+            # Validate mode/channel only when the dashboard expects On.
+            if live_onoff == "On":
+                radio_band = configured_band
+                if radio_band == "combo":
+                    detected_band = detect_active_radio_band(root, radioconfig_root)
+                    if detected_band is None:
+                        Message += "Could not determine active radio band from radiosummary\n"
                         Radio_Valid = False
                     else:
-                        radio_details.append("{}MHz".format(frequency))
-                if DB.RadioActiveChanSpacing is not None:
-                    if active_chan_spacing is None:
-                        Message += "Radio active channel spacing could not be determined\n"
-                        Radio_Valid = False
-                    elif not channel_spacing_matches(DB.RadioActiveChanSpacing, active_chan_spacing):
-                        Message += "Radio active channel spacing is {} kHz, Expected {} kHz\n".format(
-                            active_chan_spacing, DB.RadioActiveChanSpacing
-                        )
-                        Radio_Valid = False
-                    else:
-                        radio_details.append("{}kHz".format(active_chan_spacing))
-                if DB.RadioWirelessMode is not None:
-                    if wireless_mode_long is None:
-                        Message += "Radio wireless mode could not be determined\n"
-                        Radio_Valid = False
-                    elif not wireless_mode_long_matches(DB.RadioWirelessMode, wireless_mode_long):
-                        Message += "Radio wireless mode is {}, Expected {} ({})\n".format(
-                            wireless_mode_long,
-                            DB.RadioWirelessMode,
-                            wireless_mode_display_name(DB.RadioWirelessMode),
-                        )
-                        Radio_Valid = False
-                    else:
+                        radio_band = detected_band
+                live_band = radio_band
+
+                if not radio_modes_match(DB.RadioMode, live_mode):
+                    Message += "radioMode is {}, Expected {}\n".format(live_mode, DB.RadioMode)
+                    Radio_Valid = False
+
+                if radio_band == "900":
+                    network_number = xml_find_text(
+                        root,
+                        "type900/networkId",
+                        "type900/networkID",
+                        "general/networkID",
+                        "general/networkId",
+                        "general/networkNumber",
+                        "networkID",
+                    )
+                    if network_number is not None:
+                        try:
+                            live_network = int(network_number)
+                        except (TypeError, ValueError):
+                            live_network = None
+                        if live_network is not None:
+                            radio_details.append("net{}".format(live_network))
+                    if DB.RadioNetworkNumber is not None:
+                        if network_number is None:
+                            Message += "Radio network number could not be determined\n"
+                            Radio_Valid = False
+                        elif live_network is None or int(live_network) != int(DB.RadioNetworkNumber):
+                            Message += "Radio network number is {}, Expected {}\n".format(
+                                network_number, DB.RadioNetworkNumber
+                            )
+                            Radio_Valid = False
+                elif radio_band == "450":
+                    frequency = xml_find_text(
+                        root,
+                        "type450/curChannel",
+                        "general/currentChannel",
+                        "general/currentChannelMHz",
+                        "general/frequency",
+                        "radio450MHz/currentChannel",
+                    )
+                    active_chan_spacing = xml_find_text(
+                        root,
+                        "type450/activeChanSpacing",
+                    )
+                    wireless_mode_long = xml_find_text(
+                        root,
+                        "type450/curWirelessModeLong",
+                    )
+                    if frequency is not None:
+                        try:
+                            live_frequency = float(frequency)
+                        except (TypeError, ValueError):
+                            live_frequency = None
+                        if live_frequency is not None:
+                            radio_details.append("{}MHz".format(frequency))
+                    if active_chan_spacing is not None:
+                        try:
+                            live_spacing = float(active_chan_spacing)
+                        except (TypeError, ValueError):
+                            live_spacing = None
+                        if live_spacing is not None:
+                            radio_details.append("{}kHz".format(active_chan_spacing))
+                    if wireless_mode_long is not None:
+                        live_wireless = wireless_mode_long
                         radio_details.append(wireless_mode_long)
 
-        Radio_Str = RadioOnOffState + ":" + radioMode + ":" + (DB.RadioBand if DB.RadioBand else "900")
-        if DB.RadioBand == "combo" and radio_band in ("450", "900"):
-            Radio_Str += "(" + radio_band + ")"
-        if radio_details:
-            Radio_Str += ":" + ",".join(radio_details)
-    else:
-        Radio_Str = "Radio States not found"
+                    if DB.RadioFrequency is not None:
+                        if frequency is None:
+                            Message += "Radio frequency could not be determined\n"
+                            Radio_Valid = False
+                        elif live_frequency is None or abs(live_frequency - float(DB.RadioFrequency)) > 0.0005:
+                            Message += "Radio frequency is {} MHz, Expected {} MHz\n".format(
+                                frequency, DB.RadioFrequency
+                            )
+                            Radio_Valid = False
+                    if DB.RadioWirelessMode is not None:
+                        if wireless_mode_long is None:
+                            Message += "Radio wireless mode could not be determined\n"
+                            Radio_Valid = False
+                        elif not wireless_mode_long_matches(DB.RadioWirelessMode, wireless_mode_long):
+                            Message += "Radio wireless mode is {}, Expected {} ({})\n".format(
+                                wireless_mode_long,
+                                DB.RadioWirelessMode,
+                                wireless_mode_display_name(DB.RadioWirelessMode),
+                            )
+                            Radio_Valid = False
+
+            Radio_Str = live_onoff + ":" + live_mode + ":" + configured_band
+            if configured_band == "combo" and live_band in ("450", "900"):
+                Radio_Str += "(" + live_band + ")"
+            if radio_details:
+                Radio_Str += ":" + ",".join(radio_details)
+        else:
+            Radio_Str = "Radio States not found"
+            Radio_Valid = False
 
     logger.debug(DB.Address + ":" + str(DB.Port) + " : " + Radio_Str + " Valid: " + str(Radio_Valid))
 
-    DB.STATUS.execute("UPDATE STATUS SET Radio=?, Radio_Valid=? where id=?", (Radio_Str, Radio_Valid, GNSS_ID))
-    DB.conn.commit()
+    persist_radio_live_status(
+        GNSS_ID,
+        DB,
+        Radio_Str,
+        Radio_Valid,
+        live_onoff=live_onoff,
+        live_mode=live_mode,
+        live_band=live_band,
+        live_network=live_network,
+        live_frequency=live_frequency,
+        live_wireless=live_wireless,
+        live_spacing=live_spacing,
+    )
 
     if Radio_Valid:
         return (True, "")
@@ -2556,6 +2869,14 @@ def check_Ref(GNSS_ID, DB, HTTP):
             if Ref_Code:
                 Ref_Code = Ref_Code.upper()
 
+            # First successful observation: store blank base-station (Ref_Name) from live.
+            if _blank(DB.Ref_Name) and not _blank(Ref_Name):
+                DB.GNSS.execute(
+                    "UPDATE GNSS SET Ref_Name=? WHERE id=?",
+                    (Ref_Name, GNSS_ID),
+                )
+                DB.Ref_Name = Ref_Name
+
             if not (Ref_Lat == DB.Ref_Lat):
                 Ref_Valid = False
                 Message += "Latitude is " + str(Ref_Lat) + " (" + DMSstr(Ref_Lat) + ") Expected " + str(DB.Ref_Lat) + " (" + DMSstr(DB.Ref_Lat) + ")\n"
@@ -2568,7 +2889,7 @@ def check_Ref(GNSS_ID, DB, HTTP):
                 Ref_Valid = False
                 Message += "Height is " + str(Ref_Height) + " Expected " + str(DB.Ref_Height) + "\n"
 
-            if not (Ref_Name == DB.Ref_Name):
+            if not _blank(DB.Ref_Name) and not (Ref_Name == DB.Ref_Name):
                 Ref_Valid = False
                 Message += "Ref Name is '" + str(Ref_Name) + "' Expected " + str(DB.Ref_Name) + "\n"
 
@@ -2580,6 +2901,131 @@ def check_Ref(GNSS_ID, DB, HTTP):
             DB.STATUS.execute("UPDATE STATUS SET Ref_Lat=?, Ref_Long=?, Ref_Height=?, Ref_Name=?, Ref_Code=?,Ref_Valid=? where id=?", (Ref_Lat, Ref_Long, Ref_Height, Ref_Name, Ref_Code, Ref_Valid, GNSS_ID))
             DB.conn.commit()
     return(Ref_Valid, Message)
+
+
+def _xml_local_tag(tag):
+    return tag.split("}", 1)[-1] if "}" in str(tag) else tag
+
+
+def _parse_ref_station_name_from_merge(reply):
+    """Extract refStationName from merge.xml position payloads (pos= or posData=).
+
+    When refStationName is empty (e.g. <refStationName/>), use refStationId.
+    """
+    if not reply:
+        return None
+    try:
+        root = ET.fromstring(reply)
+    except ET.ParseError:
+        return None
+
+    live_name = xml_find_text(
+        root,
+        "pos/referenceStation/refStationName",
+        "posData/referenceStation/refStationName",
+        "referenceStation/refStationName",
+    )
+    if live_name:
+        return str(live_name).strip()
+
+    live_id = xml_find_text(
+        root,
+        "pos/referenceStation/refStationId",
+        "posData/referenceStation/refStationId",
+        "referenceStation/refStationId",
+    )
+    if live_id:
+        return str(live_id).strip()
+
+    # Fall back to a walk when paths differ across firmware.
+    found_name = None
+    found_id = None
+    for node in root.iter():
+        tag = _xml_local_tag(node.tag)
+        text = str(node.text).strip() if node.text is not None else ""
+        if tag == "refStationName" and text:
+            found_name = text
+            break
+        if tag == "refStationId" and text and found_id is None:
+            found_id = text
+    return found_name or found_id
+
+
+def _ref_station_names_match(expected, live_name):
+    """Exact match, or both names start with VRS (case-insensitive)."""
+    expected = str(expected).strip()
+    live_name = str(live_name).strip()
+    if expected == live_name:
+        return True
+    return expected.upper().startswith("VRS") and live_name.upper().startswith("VRS")
+
+
+def check_ref_station_name(GNSS_ID, DB, HTTP):
+    """Compare remote refStationName to the stored expected GNSS.RefStationName.
+
+    Newer firmware exposes this under merge.xml?pos=; older receivers use
+    merge.xml?posData=. Same pattern as serial number: blank expected is seeded
+    from the live remote value. Only applies for RTK position types.
+    """
+    if not pos_type_expects_rtk(DB.Pos_Type):
+        DB.STATUS.execute(
+            "UPDATE STATUS SET RefStationName=?, RefStationName_Valid=? WHERE id=?",
+            (None, True, GNSS_ID),
+        )
+        DB.conn.commit()
+        return (True, "")
+
+    Message = ""
+    live_name = None
+    # Newer receivers: ?pos= ; older: ?posData= (often empty on the other endpoint).
+    for path in (
+        "/xml/dynamic/merge.xml?pos=",
+        "/xml/dynamic/merge.xml?posData=",
+    ):
+        (reply, result) = HTTP.get(path)
+        if result == 200 and reply:
+            live_name = _parse_ref_station_name_from_merge(reply)
+            if live_name:
+                break
+
+    if live_name is None or str(live_name).strip() == "":
+        Message = "refStationName could not be determined from merge.xml?pos= or posData=\n"
+        DB.STATUS.execute(
+            "UPDATE STATUS SET RefStationName=?, RefStationName_Valid=? WHERE id=?",
+            (None, False, GNSS_ID),
+        )
+        DB.conn.commit()
+        return (False, Message)
+
+    live_name = str(live_name).strip()
+    valid = False
+    if _blank(DB.Expected_RefStationName):
+        # First successful observation: store expected RTK ref name from remote.
+        DB.GNSS.execute(
+            "UPDATE GNSS SET RefStationName=? WHERE id=?",
+            (live_name, GNSS_ID),
+        )
+        DB.Expected_RefStationName = live_name
+        valid = True
+    elif _ref_station_names_match(DB.Expected_RefStationName, live_name):
+        valid = True
+    else:
+        Message = "refStationName is '{}', Expected '{}'\n".format(
+            live_name, str(DB.Expected_RefStationName).strip()
+        )
+
+    DB.STATUS.execute(
+        "UPDATE STATUS SET RefStationName=?, RefStationName_Valid=? WHERE id=?",
+        (live_name, valid, GNSS_ID),
+    )
+    DB.conn.commit()
+    logger.debug(
+        DB.Address + ":" + str(DB.Port)
+        + " refStationName: " + str(live_name)
+        + " Expected: " + str(DB.Expected_RefStationName)
+        + " Valid: " + str(valid)
+    )
+    return (valid, Message)
 
 
 def check_Tracking(GNSS_ID, DB, HTTP):
