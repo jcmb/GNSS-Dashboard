@@ -111,14 +111,18 @@ sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py <GNSS_ID>
 sudo usermod -aG nagios "$USER"
 ```
 
-For troubleshooting slow or failing checks, run with verbose logging on stderr (`-v` = INFO with per-check and HTTP timings; `-vv` = DEBUG):
+For troubleshooting slow or failing checks:
+
+- **CLI:** `-v` = INFO with per-check and HTTP timings; `-vv` = DEBUG (stderr):
 
 ```bash
 sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -v <GNSS_ID>
 sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -vv <GNSS_ID>
 ```
 
-Nagios still calls the script with only the GNSS id (no `-v`), so production output stays quiet.
+- **Per receiver (Nagios):** enable **Verbose Status** on the edit form. `Status_Update.py` then writes timings to `/var/www/html/Dashboard/SysLog/Status_Update_<id>.log` without changing the Nagios plugin stdout line.
+
+Nagios host reachability uses `http_active` (HTTP) or `http_active_ssl` (HTTPS). Plain `check_http` against a TLS port often reports `HTTP CRITICAL - No data received from host` even when `Status_Update` Overview checks succeed — re-save the receiver after enabling HTTPS so the host object picks up `http_active_ssl`.
 
 `Status_Update.py` closes the DB while polling receivers and writes STATUS once at the end. If you still see lock contention under heavy Nagios parallelism, consider serializing checks.
 

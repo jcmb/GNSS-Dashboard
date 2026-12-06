@@ -44,8 +44,12 @@ parser.add_argument(
 args = parser.parse_args()
 
 
-def configure_logging(verbosity):
-    """ERROR by default (Nagios-quiet); -v INFO; -vv DEBUG. Verbose goes to stderr."""
+def configure_logging(verbosity, log_file=None, to_stderr=None):
+    """ERROR by default (Nagios-quiet); -v INFO; -vv DEBUG.
+
+    CLI -v/-vv writes to stderr. Per-receiver VerboseStatus writes to log_file
+    so Nagios plugin stdout stays a single OK/ERROR line.
+    """
     if verbosity >= 2:
         level = logging.DEBUG
     elif verbosity >= 1:
@@ -53,20 +57,38 @@ def configure_logging(verbosity):
     else:
         level = logging.ERROR
 
+    if to_stderr is None:
+        to_stderr = args.verbose > 0
+
     logger.handlers.clear()
     logger.setLevel(level)
     logger.propagate = False
 
     try:
         syslog = logging.handlers.SysLogHandler(address='/dev/log')
-        syslog.setLevel(logging.WARNING if verbosity else logging.ERROR)
+        # Per-receiver file/CLI verbose also elevates syslog so journalctl shows timing
+        syslog.setLevel(logging.INFO if verbosity else logging.ERROR)
         syslog.setFormatter(logging.Formatter(LOG_FORMAT))
         logger.addHandler(syslog)
     except FileNotFoundError:
         # Non-Linux / no syslog socket (dev environments)
         pass
 
-    if verbosity >= 1:
+    if log_file and verbosity >= 1:
+        try:
+            log_dir = os.path.dirname(log_file)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            file_handler = logging.FileHandler(log_file)
+            file_handler.setLevel(level)
+            file_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+            logger.addHandler(file_handler)
+        except OSError as err:
+            # Fall back to stderr so verbose still works if the log dir is not writable
+            sys.stderr.write("Status_Update: could not open verbose log {}: {}\n".format(log_file, err))
+            to_stderr = True
+
+    if to_stderr and verbosity >= 1:
         stream = logging.StreamHandler(sys.stderr)
         stream.setLevel(level)
         stream.setFormatter(logging.Formatter(LOG_FORMAT))
@@ -84,7 +106,7 @@ def configure_logging(verbosity):
         logging.getLogger("requests").addHandler(logging.NullHandler())
 
 
-configure_logging(args.verbose)
+configure_logging(args.verbose, to_stderr=args.verbose > 0)
 
 # execfile replacement for Python 3
 db_inc_path = "/usr/lib/cgi-bin/Dashboard/db.inc.py"
@@ -451,6 +473,10 @@ class DB_Class:
             self.VerifyTLS = gnss_verify_tls_enabled(row["VerifyTLS"])
         except (KeyError, IndexError, TypeError):
             self.VerifyTLS = False
+        try:
+            self.VerboseStatus = row["VerboseStatus"] in (1, True, "1", "true", "True")
+        except (KeyError, IndexError, TypeError):
+            self.VerboseStatus = False
         self.User_ID = row["User_ID"]
         self.name = row["name"]
         self.Firmware = row["Firmware"]
@@ -3518,11 +3544,29 @@ def check_timed(GNSS_ID, DB, HTTP):
 
 DB = DB_Class()
 _run_t0 = time.monotonic()
-logger.info("Status_Update start GNSS_ID=%s verbose=%s", args.GNSS_ID, args.verbose)
 DB.open()
 firmware_Versions = DB.read_Firmware_configuration()
 DB.read_GNSS_configuration(args.GNSS_ID)
 DB.read_status_syslog(args.GNSS_ID)
+
+# Per-receiver Verbose Status (Nagios-safe): file + syslog INFO, not stderr
+_verbosity = args.verbose
+_verbose_log = None
+if DB.VerboseStatus:
+    _verbosity = max(_verbosity, 1)
+    _verbose_log = "/var/www/html/Dashboard/SysLog/Status_Update_{}.log".format(args.GNSS_ID)
+configure_logging(
+    _verbosity,
+    log_file=_verbose_log,
+    to_stderr=args.verbose > 0,
+)
+logger.info(
+    "Status_Update start GNSS_ID=%s cli_verbose=%s db_verbose=%s log_file=%s",
+    args.GNSS_ID,
+    args.verbose,
+    DB.VerboseStatus,
+    _verbose_log or "-",
+)
 logger.info(
     "receiver %s:%s https=%s verify_tls=%s enabled=%s name=%r",
     DB.Address,

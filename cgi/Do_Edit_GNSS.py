@@ -137,6 +137,7 @@ else:
 
 Use_HTTPS = "UseHTTPS" in form
 Verify_TLS = Use_HTTPS and ("VerifyTLS" in form)
+Verbose_Status = "VerboseStatus" in form
 
 if "Firmware" not in form:
     print("Firmware must be entered")
@@ -495,7 +496,7 @@ upsert_id = GNSS_ID if Update else None
 # 1. Store all your data in a tuple first
 data_values = (
     upsert_id,
-    User_ID, Enabled, Name, Firmware, Loc_Group, Address, Port, Use_HTTPS, Verify_TLS, Receiver_Type,
+    User_ID, Enabled, Name, Firmware, Loc_Group, Address, Port, Use_HTTPS, Verify_TLS, Verbose_Status, Receiver_Type,
     Password, Pos_Type, Static, LowLatency, Elev_Mask, PDOP, Logging_Enabled,
     Logging_Duration, Logging_Measurement_Interval, Logging_Position_Interval,
     FTP_Enabled, FTP_To, Antenna, Measurement_Method, Ant_Height, Ref_Name,
@@ -522,7 +523,7 @@ placeholders = ', '.join(['?'] * len(data_values))
 # 3. Use an f-string to inject the placeholders into your SQL command
 sql_query = f'''
     INSERT INTO GNSS (
-        id, User_ID, Enabled, name, Firmware, Loc_Group, Address, Port, UseHTTPS, VerifyTLS, Reciever_Type,
+        id, User_ID, Enabled, name, Firmware, Loc_Group, Address, Port, UseHTTPS, VerifyTLS, VerboseStatus, Reciever_Type,
         Password, Pos_Type, Static, LowLatency, Elev_Mask, PDOP, Logging_Enabled,
         Logging_Duration, Logging_Measurement_Interval, Logging_Position_Interval,
         FTP_Enabled, FTP_To, Antenna, Measurement_Method, Ant_Height, Ref_Name,
@@ -554,6 +555,7 @@ sql_query = f'''
         Port=excluded.Port,
         UseHTTPS=excluded.UseHTTPS,
         VerifyTLS=excluded.VerifyTLS,
+        VerboseStatus=excluded.VerboseStatus,
         Reciever_Type=excluded.Reciever_Type,
         Password=excluded.Password,
         Pos_Type=excluded.Pos_Type,
@@ -680,7 +682,11 @@ if Enabled:
         Nagios_File.write("   alias " + Name + "\n")
         Nagios_File.write("   address " + Address + "\n")
         Nagios_File.write("   _port " + Port + "\n")
-        Nagios_File.write("   check_command http_active\n")
+        # Plain check_http against an HTTPS port yields "HTTP CRITICAL - No data received from host"
+        if Use_HTTPS:
+            Nagios_File.write("   check_command http_active_ssl\n")
+        else:
+            Nagios_File.write("   check_command http_active\n")
         Nagios_File.write("   max_check_attempts 2\n")
         Nagios_File.write("   parents " + Loc_Group + "\n")
         Nagios_File.write("   contacts " + User_Name + "\n")

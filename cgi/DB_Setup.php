@@ -19,6 +19,7 @@
       Port INTEGER,
       UseHTTPS BOOLEAN,
       VerifyTLS BOOLEAN,
+      VerboseStatus BOOLEAN,
       Reciever_Type TEXT,
       Serial_Number TEXT,
       RefStationName TEXT,

@@ -59,6 +59,7 @@ else {
          'RadioActiveChanSpacing' => 'NUMERIC',
          'UseHTTPS' => 'BOOLEAN',
          'VerifyTLS' => 'BOOLEAN',
+         'VerboseStatus' => 'BOOLEAN',
          'Serial_Number' => 'TEXT',
          'RefStationName' => 'TEXT'
       );
@@ -190,6 +191,7 @@ else {
    $radio_active_chan_spacing = (!empty($row) && $row["RadioActiveChanSpacing"] !== null && $row["RadioActiveChanSpacing"] !== "") ? $row["RadioActiveChanSpacing"] : "12.5";
    $use_https = (!empty($row) && gnss_use_https_enabled($row["UseHTTPS"]));
    $verify_tls = (!empty($row) && gnss_verify_tls_enabled(isset($row["VerifyTLS"]) ? $row["VerifyTLS"] : false));
+   $verbose_status = (!empty($row) && !empty($row["VerboseStatus"]) && (string)$row["VerboseStatus"] !== "0");
    $receiver_port = (!empty($row) && $row["Port"] !== null && $row["Port"] !== "") ? $row["Port"] : "80";
    $receiver_address = (!empty($row) && !empty($row["Address"])) ? $row["Address"] : "";
    $receiver_url = gnss_receiver_url($receiver_address, $receiver_port, $use_https);
@@ -430,6 +432,13 @@ Authentication:
 Nagios Monitor:
 </td><td>
 <input name="NAGIOS" type="checkbox" <?php echo ($row["NAGIOS"]==1?"checked":""); echo ($Editing?"":"checked") ?>/>
+</td></tr>
+
+<tr><td>
+Verbose Status:
+</td><td>
+<input name="VerboseStatus" id="VerboseStatus" type="checkbox" <?php echo ($verbose_status?"checked":""); ?>/>
+<span style="margin-left:0.5em;color:#666;">Log Status_Update timings to SysLog/Status_Update_&lt;id&gt;.log (this receiver only)</span>
 </td></tr>
 </table>
 <p/>

@@ -96,6 +96,9 @@ function gnss_ensure_https_column($db) {
    if (!isset($existing['VerifyTLS'])) {
       $db->exec('ALTER TABLE GNSS ADD COLUMN VerifyTLS BOOLEAN');
    }
+   if (!isset($existing['VerboseStatus'])) {
+      $db->exec('ALTER TABLE GNSS ADD COLUMN VerboseStatus BOOLEAN');
+   }
 }
 
 function gnss_require_user_id($db) {

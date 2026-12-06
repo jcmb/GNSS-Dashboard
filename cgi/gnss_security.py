@@ -171,7 +171,7 @@ def receiver_url(address, port, use_https=False, path=""):
 
 
 def ensure_gnss_https_column(conn):
-    for col in ("UseHTTPS", "VerifyTLS"):
+    for col in ("UseHTTPS", "VerifyTLS", "VerboseStatus"):
         try:
             conn.execute("ALTER TABLE GNSS ADD COLUMN {} BOOLEAN".format(col))
             conn.commit()
