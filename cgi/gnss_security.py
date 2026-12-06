@@ -170,14 +170,44 @@ def receiver_url(address, port, use_https=False, path=""):
     return url
 
 
+def ensure_table_columns(conn, table, columns):
+    """Add only missing columns (PRAGMA first). Avoids ALTER-on-every-run lock storms."""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table or ""):
+        raise ValueError("Invalid table name")
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info({})".format(table))
+    }
+    added = False
+    for name, coltype in columns:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name or ""):
+            raise ValueError("Invalid column name")
+        if name in existing:
+            continue
+        conn.execute(
+            "ALTER TABLE {} ADD COLUMN {} {}".format(table, name, coltype)
+        )
+        added = True
+    if added:
+        conn.commit()
+
+
 def ensure_gnss_https_column(conn):
-    for col in ("UseHTTPS", "VerifyTLS", "VerboseStatus"):
-        try:
-            conn.execute("ALTER TABLE GNSS ADD COLUMN {} BOOLEAN".format(col))
-            conn.commit()
-        except Exception as err:
-            if "duplicate column name" not in str(err).lower():
-                raise
+    ensure_table_columns(
+        conn,
+        "GNSS",
+        (
+            ("UseHTTPS", "BOOLEAN"),
+            ("VerifyTLS", "BOOLEAN"),
+            ("VerboseStatus", "BOOLEAN"),
+        ),
+    )
+    try:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gnss_user_id ON GNSS(User_ID)"
+        )
+        conn.commit()
+    except Exception:
+        pass
 
 
 def sanitize_upload_filename(name):

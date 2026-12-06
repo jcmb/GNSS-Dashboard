@@ -41,7 +41,11 @@ $(document).ready(function()
    include 'db.inc.php';
    include 'security.inc.php';
 
-   $user_id = gnss_require_user_id(gnss_open_db());
+   $db = gnss_open_db();
+   if (!$db) {
+      die("Failed to open GNSS.db");
+   }
+   $user_id = gnss_require_user_id($db);
    echo '<input name="User_ID" type="hidden" value="'.h($user_id).'">';
 ?>
 
@@ -222,13 +226,7 @@ $(document).ready(function()
   }
 
 
-// Connect to sqlite
-
-$db = gnss_open_db();
-
-if (! $db) {
-   die ("Failed to open GNSS.db");
-   }
+// Reuse the same DB handle opened above (a second open can wait another busyTimeout).
 
 $stmt = $db->prepare('SELECT * FROM GNSS WHERE User_ID=?');
 $stmt->bindValue(1, $user_id, SQLITE3_INTEGER);

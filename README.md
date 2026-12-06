@@ -94,7 +94,7 @@ If email is enabled, the configured To address matches the database, and `<resul
 
 ### Database access
 
-The web UI and background `Status_Update.py` jobs share one SQLite database (`GNSS.db`). Connections use **WAL mode** and a **10 second busy timeout** (`gnss_open_db()` in PHP, `open_database()` in Python) so list pages do not fail when Nagios runs many checks at once.
+The web UI and background `Status_Update.py` jobs share one SQLite database (`GNSS.db`). Connections use **WAL mode** and a **10 second busy timeout** (`gnss_open_db()` in PHP, `open_database()` in Python) so list pages do not fail when Nagios runs many checks at once. Schema migration helpers use `PRAGMA table_info` and only run `ALTER TABLE` when a column is missing — retrying `ALTER` on every status check caused write-lock storms that made `Receiver_List.php` / `List_Status.php` wait many seconds.
 
 **WAL needs a writable directory**, not only a writable `.db` file. Opening the DB creates or updates `GNSS.db-wal` and `GNSS.db-shm` next to `GNSS.db`. If you see `Error opening db` when not root, check:
 

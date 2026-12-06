@@ -50,7 +50,11 @@ $(document).ready(function()
    include 'db.inc.php';
    include 'security.inc.php';
 
-   $user_id = gnss_require_user_id(gnss_open_db());
+   $db = gnss_open_db();
+   if (!$db) {
+      die("Failed to open GNSS.db");
+   }
+   $user_id = gnss_require_user_id($db);
    echo '<input name="User_ID" type="hidden" value="'.h($user_id).'">';
 ?>
 
@@ -725,13 +729,7 @@ $(document).ready(function()
   }
 
 
-// Connect to sqlite
-
-$db = gnss_open_db();
-
-if (! $db) {
-   die ("Failed to open GNSS.db");
-   }
+// Reuse the same DB handle opened above (avoids a second busyTimeout wait).
 
 $pragma_cols = $db->query("PRAGMA table_info(STATUS)");
 $have_ntrip_valid_col = false;

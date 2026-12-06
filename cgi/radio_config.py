@@ -163,22 +163,21 @@ def wireless_mode_long_matches(mode_id, actual_long):
 
 
 def ensure_gnss_radio_columns(conn):
-    columns = (
-        ("RadioBand", "TEXT"),
-        ("RadioNetworkNumber", "INTEGER"),
-        ("RadioFrequency", "NUMERIC"),
-        ("RadioWirelessMode", "INTEGER"),
-        ("RadioActiveChanSpacing", "NUMERIC"),
-        ("Serial_Number", "TEXT"),
-        ("RefStationName", "TEXT"),
+    from gnss_security import ensure_table_columns
+
+    ensure_table_columns(
+        conn,
+        "GNSS",
+        (
+            ("RadioBand", "TEXT"),
+            ("RadioNetworkNumber", "INTEGER"),
+            ("RadioFrequency", "NUMERIC"),
+            ("RadioWirelessMode", "INTEGER"),
+            ("RadioActiveChanSpacing", "NUMERIC"),
+            ("Serial_Number", "TEXT"),
+            ("RefStationName", "TEXT"),
+        ),
     )
-    for name, coltype in columns:
-        try:
-            conn.execute("ALTER TABLE GNSS ADD COLUMN {} {}".format(name, coltype))
-            conn.commit()
-        except sqlite3.OperationalError as err:
-            if "duplicate column name" not in str(err).lower():
-                raise
 
 
 def pos_type_expects_rtk(pos_type):
