@@ -67,6 +67,10 @@ function gnss_use_https_enabled($value) {
    return !empty($value) && (string)$value !== "0";
 }
 
+function gnss_verify_tls_enabled($value) {
+   return !empty($value) && (string)$value !== "0";
+}
+
 function gnss_receiver_url($address, $port, $use_https = false) {
    if ($address === null || $address === "") {
       return "";
@@ -88,6 +92,9 @@ function gnss_ensure_https_column($db) {
    }
    if (!isset($existing['UseHTTPS'])) {
       $db->exec('ALTER TABLE GNSS ADD COLUMN UseHTTPS BOOLEAN');
+   }
+   if (!isset($existing['VerifyTLS'])) {
+      $db->exec('ALTER TABLE GNSS ADD COLUMN VerifyTLS BOOLEAN');
    }
 }
 

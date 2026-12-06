@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import cgi
+import re
 import sqlite3
 import sys
 import urllib.parse
@@ -22,6 +23,8 @@ from gnss_security import (
     verify_user_exists,
     receiver_url,
     gnss_use_https_enabled,
+    gnss_verify_tls_enabled,
+    ensure_gnss_https_column,
 )
 
 #cgitb.enable()
@@ -31,6 +34,7 @@ print()
 
 try:
    conn = open_database()
+   ensure_gnss_https_column(conn)
 except sqlite3.Error as err:
    print("Error opening db. {}: {}\n".format(databaseFile(), err))
    sys.exit(1)
@@ -71,7 +75,10 @@ except ValueError as exc:
     print(f"Invalid request: {exc}<br/>")
     sys.exit(400)
 
-cursor.execute('SELECT id, User_ID, Address, Port, Password, UseHTTPS from GNSS WHERE (id=? and User_ID=?) ', (GNSS_ID, User_ID))
+cursor.execute(
+    'SELECT id, User_ID, Address, Port, Password, UseHTTPS, VerifyTLS from GNSS WHERE (id=? and User_ID=?) ',
+    (GNSS_ID, User_ID),
+)
 GNSS_details = cursor.fetchone()
 
 if GNSS_details is None:
@@ -82,6 +89,7 @@ Address = str(GNSS_details[2])
 Port = str(GNSS_details[3])
 Password = decrypt_receiver_password(GNSS_details[4])
 Use_HTTPS = gnss_use_https_enabled(GNSS_details[5])
+Verify_TLS = Use_HTTPS and gnss_verify_tls_enabled(GNSS_details[6])
 
 if not re.match(r'^[0-9]+$', Port):
     print("Invalid receiver port<br/>")
@@ -95,7 +103,7 @@ base64_string = base64.b64encode(auth_string.encode('utf-8')).decode('ascii')
 request.add_header("Authorization", "Basic %s" % base64_string)
 
 try:
-    if Use_HTTPS:
+    if Use_HTTPS and not Verify_TLS:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE

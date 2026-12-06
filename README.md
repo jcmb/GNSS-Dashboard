@@ -111,6 +111,15 @@ sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py <GNSS_ID>
 sudo usermod -aG nagios "$USER"
 ```
 
+For troubleshooting slow or failing checks, run with verbose logging on stderr (`-v` = INFO with per-check and HTTP timings; `-vv` = DEBUG):
+
+```bash
+sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -v <GNSS_ID>
+sudo -u www-data /usr/lib/cgi-bin/Dashboard/Status_Update.py -vv <GNSS_ID>
+```
+
+Nagios still calls the script with only the GNSS id (no `-v`), so production output stays quiet.
+
 `Status_Update.py` closes the DB while polling receivers and writes STATUS once at the end. If you still see lock contention under heavy Nagios parallelism, consider serializing checks.
 
 ## Web UI
@@ -136,7 +145,8 @@ All pages require `User_ID` in the query string (from sign-in).
 
 Notable radio and connectivity fields:
 
-- **HTTPS** — use `https://` when opening the receiver link and during status checks (`verify=False` for self-signed certs).
+- **HTTPS** — use `https://` when opening the receiver link and during status checks.
+- **Verify TLS** — when HTTPS is enabled, optionally validate the receiver certificate (off by default for self-signed certs; suppresses `InsecureRequestWarning` when off).
 - **Radio Band** — `900 MHz` or `450 MHz` (not combo).
 - **Radio On** — when off, status checks only verify on/off state; frequency, wireless mode, and other radio fields are not compared.
 - **450 MHz** — frequency, active channel spacing (12.5 / 25 kHz), wireless mode.

@@ -16,6 +16,8 @@ import os.path
 import stat
 #import base64
 import requests
+import urllib3
+from urllib3.exceptions import InsecureRequestWarning
 import datetime
 import time
 import logging
@@ -26,26 +28,63 @@ import urllib.parse
 from pprint import pprint
 
 logger = logging.getLogger('Status_Update')
-logger.setLevel(logging.ERROR)
-logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s')
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
 
-try:
-    handler = logging.handlers.SysLogHandler(address='/dev/log')
-    logger.addHandler(handler)
-except FileNotFoundError:
-    # Handle cases where /dev/log doesn't exist (e.g., non-Linux dev environments)
-    pass
-
-#logger.removeHandler(logger.handlers[0])
-#logger.propagate = False
-
-#logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s',level=logging.INFO)
-logging.getLogger("requests").setLevel(logging.WARNING)
-logging.getLogger('requests').addHandler(logging.NullHandler())
-
-parser = argparse.ArgumentParser()
-parser.add_argument("GNSS_ID")
+parser = argparse.ArgumentParser(
+    description="Poll a GNSS receiver and update STATUS for Nagios / the dashboard.",
+)
+parser.add_argument("GNSS_ID", help="GNSS receiver id from the GNSS table")
+parser.add_argument(
+    "-v",
+    "--verbose",
+    action="count",
+    default=0,
+    help="Verbose logging to stderr (-v INFO with check/HTTP timing, -vv DEBUG)",
+)
 args = parser.parse_args()
+
+
+def configure_logging(verbosity):
+    """ERROR by default (Nagios-quiet); -v INFO; -vv DEBUG. Verbose goes to stderr."""
+    if verbosity >= 2:
+        level = logging.DEBUG
+    elif verbosity >= 1:
+        level = logging.INFO
+    else:
+        level = logging.ERROR
+
+    logger.handlers.clear()
+    logger.setLevel(level)
+    logger.propagate = False
+
+    try:
+        syslog = logging.handlers.SysLogHandler(address='/dev/log')
+        syslog.setLevel(logging.WARNING if verbosity else logging.ERROR)
+        syslog.setFormatter(logging.Formatter(LOG_FORMAT))
+        logger.addHandler(syslog)
+    except FileNotFoundError:
+        # Non-Linux / no syslog socket (dev environments)
+        pass
+
+    if verbosity >= 1:
+        stream = logging.StreamHandler(sys.stderr)
+        stream.setLevel(level)
+        stream.setFormatter(logging.Formatter(LOG_FORMAT))
+        logger.addHandler(stream)
+    elif not logger.handlers:
+        # Ensure ERROR still has somewhere to go when syslog is unavailable
+        stream = logging.StreamHandler(sys.stderr)
+        stream.setLevel(level)
+        stream.setFormatter(logging.Formatter(LOG_FORMAT))
+        logger.addHandler(stream)
+
+    logging.getLogger("requests").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    if verbosity < 2:
+        logging.getLogger("requests").addHandler(logging.NullHandler())
+
+
+configure_logging(args.verbose)
 
 # execfile replacement for Python 3
 db_inc_path = "/usr/lib/cgi-bin/Dashboard/db.inc.py"
@@ -57,7 +96,14 @@ else:
     # Assuming databaseFile() is defined in that file.
     pass
 
-from gnss_security import decrypt_receiver_password, receiver_login_locked, ensure_gnss_https_column, receiver_url, receiver_scheme
+from gnss_security import (
+    decrypt_receiver_password,
+    receiver_login_locked,
+    ensure_gnss_https_column,
+    receiver_url,
+    receiver_scheme,
+    gnss_verify_tls_enabled,
+)
 from radio_config import (
     ensure_gnss_radio_columns,
     radio_modes_match,
@@ -401,6 +447,10 @@ class DB_Class:
         self.Address = row["Address"]
         self.Port = row["Port"]
         self.UseHTTPS = row["UseHTTPS"] == 1 if row["UseHTTPS"] is not None else False
+        try:
+            self.VerifyTLS = gnss_verify_tls_enabled(row["VerifyTLS"])
+        except (KeyError, IndexError, TypeError):
+            self.VerifyTLS = False
         self.User_ID = row["User_ID"]
         self.name = row["name"]
         self.Firmware = row["Firmware"]
@@ -499,40 +549,59 @@ class DB_Class:
             self.DynDNS_Enabled=False
 
 class HTTP_Class:
-    def __init__(self, Host, Port, User_Name, Password, TimeOut, use_https=False):
+    def __init__(self, Host, Port, User_Name, Password, TimeOut, use_https=False, verify_tls=False):
         self.Ses = requests.Session()
         self.Ses.auth = (User_Name, Password)
         self.Host = Host
         self.Port = Port
         self.TimeOut = TimeOut
         self.UseHTTPS = use_https
+        self.VerifyTLS = bool(verify_tls) if use_https else False
         self.Scheme = receiver_scheme(use_https)
         self.last_url = None
         self.last_error = None
         self.last_status = None
+        if self.UseHTTPS and not self.VerifyTLS:
+            urllib3.disable_warnings(InsecureRequestWarning)
 
     def url(self, url_part):
         return receiver_url(self.Host, self.Port, self.UseHTTPS, url_part)
+
+    def _tls_kwargs(self):
+        kwargs = {"timeout": self.TimeOut}
+        if self.UseHTTPS:
+            kwargs["verify"] = self.VerifyTLS
+        return kwargs
 
     def get(self, url_part):
         self.last_url = self.url(url_part)
         self.last_error = None
         self.last_status = None
+        t0 = time.monotonic()
         try:
-            kwargs = {"timeout": self.TimeOut}
-            if self.UseHTTPS:
-                kwargs["verify"] = False
-            Response = self.Ses.get(self.last_url, **kwargs)
+            Response = self.Ses.get(self.last_url, **self._tls_kwargs())
             self.last_status = Response.status_code
             if Response.status_code != 200:
                 reply = None
                 self.last_error = "HTTP {}".format(Response.status_code)
             else:
                 reply = Response.text
+            logger.info(
+                "HTTP GET %s -> %s in %.2fs",
+                self.last_url,
+                Response.status_code,
+                time.monotonic() - t0,
+            )
             return (reply, Response.status_code)
         except Exception as err:
             self.last_status = 0
             self.last_error = "{}: {}".format(type(err).__name__, err)
+            logger.info(
+                "HTTP GET %s failed in %.2fs: %s",
+                self.last_url,
+                time.monotonic() - t0,
+                self.last_error,
+            )
             return (None, 0)
 
     def download_to_file(self, url_part, dest_path, max_bytes=50 * 1024 * 1024):
@@ -540,10 +609,9 @@ class HTTP_Class:
         self.last_url = self.url(url_part)
         self.last_error = None
         self.last_status = None
-        base_kwargs = {"timeout": self.TimeOut}
-        if self.UseHTTPS:
-            base_kwargs["verify"] = False
+        base_kwargs = self._tls_kwargs()
         tmp_path = dest_path + ".tmp"
+        t0 = time.monotonic()
         try:
             Response = self.Ses.get(
                 self.last_url, allow_redirects=True, stream=True, **base_kwargs
@@ -552,6 +620,12 @@ class HTTP_Class:
             if Response.status_code != 200:
                 self.last_error = "HTTP {}".format(Response.status_code)
                 Response.close()
+                logger.info(
+                    "HTTP GET %s -> %s in %.2fs",
+                    self.last_url,
+                    Response.status_code,
+                    time.monotonic() - t0,
+                )
                 return None
 
             total = 0
@@ -563,16 +637,35 @@ class HTTP_Class:
                         total += len(chunk)
                         if total > max_bytes:
                             self.last_error = "body exceeds {} bytes".format(max_bytes)
+                            logger.info(
+                                "HTTP GET %s aborted after %.2fs: %s",
+                                self.last_url,
+                                time.monotonic() - t0,
+                                self.last_error,
+                            )
                             return None
                         out.write(chunk)
             finally:
                 Response.close()
+            logger.info(
+                "HTTP GET %s -> %s (%s bytes) in %.2fs",
+                self.last_url,
+                self.last_status,
+                total,
+                time.monotonic() - t0,
+            )
 
             os.replace(tmp_path, dest_path)
             return total
         except Exception as err:
             self.last_status = 0
             self.last_error = "{}: {}".format(type(err).__name__, err)
+            logger.info(
+                "HTTP GET %s failed in %.2fs: %s",
+                self.last_url,
+                time.monotonic() - t0,
+                self.last_error,
+            )
             return None
         finally:
             try:
@@ -580,6 +673,31 @@ class HTTP_Class:
                     os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def run_check(label, fn, *fn_args):
+    """Run a status check with timing suitable for -v troubleshooting."""
+    t0 = time.monotonic()
+    logger.info("check %s: start", label)
+    result = fn(*fn_args)
+    elapsed = time.monotonic() - t0
+    if isinstance(result, tuple) and len(result) >= 1:
+        ok = result[0]
+        msg = ""
+        if len(result) > 1 and result[1]:
+            msg = str(result[1]).strip().replace("\n", " | ")
+        if ok:
+            logger.info("check %s: ok in %.2fs", label, elapsed)
+        else:
+            logger.info(
+                "check %s: FAIL in %.2fs%s",
+                label,
+                elapsed,
+                (" — " + msg) if msg else "",
+            )
+    else:
+        logger.info("check %s: done in %.2fs result=%r", label, elapsed, result)
+    return result
 
 
 def STATUS_Update_Check(DB, GNSS_ID, Enabled):
@@ -1183,10 +1301,10 @@ _EMAIL_PASSING_RESULTS = frozenset({
 })
 
 
-def _email_log(DB, message):
-    """Email recovery diagnostics: ERROR so they show with default logger level."""
+def _email_log(DB, message, level=logging.INFO):
+    """Email diagnostics. INFO by default (visible with -v); pass WARNING/ERROR for real problems."""
     line = DB.Address + ":" + str(DB.Port) + " " + message
-    logger.error(line)
+    logger.log(level, line)
     return line
 
 
@@ -1313,6 +1431,7 @@ def _recover_email_status(DB, HTTP, root, smtp_to):
             "Email recovery gave up after {} attempt(s): {}".format(
                 attempt, _email_snapshot(last_root)
             ),
+            level=logging.WARNING,
         )
     )
     return last_root, notes
@@ -1327,7 +1446,7 @@ def check_email(GNSS_ID, DB, HTTP):
         Email_Valid = False
         detail = fetch_err or HTTP.last_error or "unknown"
         Message = "Could not determine Email (http={}, {})\n".format(result, detail)
-        _email_log(DB, Message.strip())
+        _email_log(DB, Message.strip(), level=logging.ERROR)
         return(Email_Valid, Message)
 
     Email_Valid = True
@@ -1338,7 +1457,7 @@ def check_email(GNSS_ID, DB, HTTP):
         Email_Enabled = False
 
     initial = "Email initial: {}".format(_email_snapshot(root, result))
-    _email_log(DB, initial)
+    _email_log(DB, initial, level=logging.INFO)
 
     if not (Email_Enabled == DB.Email_Enabled):
         Email_Valid = False
@@ -2610,11 +2729,20 @@ def check_Auth(GNSS_ID, DB, HTTP):
     Auth = "Unknown"
     Message = ""
 
-    # logging.debug(Host+":"+str(Port)+ " Checking Auth: ")
     Auth = "Unknown"
     try:
         auth_url = receiver_url(Host, Port, HTTP.UseHTTPS, "/prog/show?pdopMask")
-        Response = Ses.get(auth_url, timeout=TimeOut, verify=not HTTP.UseHTTPS)
+        tls_verify = HTTP.VerifyTLS if HTTP.UseHTTPS else True
+        if HTTP.UseHTTPS and not HTTP.VerifyTLS:
+            urllib3.disable_warnings(InsecureRequestWarning)
+        t0 = time.monotonic()
+        Response = Ses.get(auth_url, timeout=TimeOut, verify=tls_verify)
+        logger.info(
+            "HTTP GET %s -> %s in %.2fs",
+            auth_url,
+            Response.status_code,
+            time.monotonic() - t0,
+        )
 
         # print(Response.status_code)
         if Response.status_code == 401:
@@ -2626,7 +2754,14 @@ def check_Auth(GNSS_ID, DB, HTTP):
             if m:
                 PDOP = int(m.group(1), 10)
                 set_url = receiver_url(Host, Port, HTTP.UseHTTPS, "/prog/set?PdopMask&mask=" + str(PDOP))
-                Response = Ses.get(set_url, timeout=TimeOut, verify=not HTTP.UseHTTPS)
+                t0 = time.monotonic()
+                Response = Ses.get(set_url, timeout=TimeOut, verify=tls_verify)
+                logger.info(
+                    "HTTP GET %s -> %s in %.2fs",
+                    set_url,
+                    Response.status_code,
+                    time.monotonic() - t0,
+                )
 
                 m = re.search(r'^ERROR', Response.text)
                 if m:
@@ -2635,8 +2770,8 @@ def check_Auth(GNSS_ID, DB, HTTP):
                 else:
                     logger.debug(DB.Address + ":" + str(DB.Port) + " Auth:: Disabled")
                     Auth = "no"
-    except:
-        pass
+    except Exception as err:
+        logger.info("Auth check request failed: %s: %s", type(err).__name__, err)
 
 
     Auth_Valid = Auth.lower() == DB.Auth.lower()
@@ -3382,10 +3517,21 @@ def check_timed(GNSS_ID, DB, HTTP):
 
 
 DB = DB_Class()
+_run_t0 = time.monotonic()
+logger.info("Status_Update start GNSS_ID=%s verbose=%s", args.GNSS_ID, args.verbose)
 DB.open()
 firmware_Versions = DB.read_Firmware_configuration()
 DB.read_GNSS_configuration(args.GNSS_ID)
 DB.read_status_syslog(args.GNSS_ID)
+logger.info(
+    "receiver %s:%s https=%s verify_tls=%s enabled=%s name=%r",
+    DB.Address,
+    DB.Port,
+    DB.UseHTTPS,
+    DB.VerifyTLS,
+    DB.Enabled,
+    DB.name,
+)
 DB.begin_status_batch()
 
 
@@ -3396,20 +3542,36 @@ STATUS_Update_Check (DB, args.GNSS_ID, DB.Enabled)
 
 if not DB.Enabled:
     DB.flush_status_batch()
+    logger.info("host disabled; exiting OK (%.2fs)", time.monotonic() - _run_t0)
     print("OK: Host Disabled")
     sys.exit(0)
 
-HTTP = HTTP_Class(DB.Address, DB.Port, DB.User_Name, DB.Password, 10, DB.UseHTTPS)
+HTTP = HTTP_Class(DB.Address, DB.Port, DB.User_Name, DB.Password, 10, DB.UseHTTPS, DB.VerifyTLS)
 # DB.Password
 
+_t = time.monotonic()
+logger.info("check login_locked: start")
 (locked, locked_message) = check_login_locked(args.GNSS_ID, DB, HTTP)
+logger.info(
+    "check login_locked: done in %.2fs locked=%s",
+    time.monotonic() - _t,
+    locked,
+)
 if locked:
     logger.warning(DB.Address + ":" + str(DB.Port) + " login locked out")
     DB.flush_status_batch()
     print("ERROR: " + locked_message.strip())
     sys.exit(2)
 
-if not check_firmware_and_password(args.GNSS_ID, DB, HTTP):
+_t = time.monotonic()
+logger.info("check firmware_and_password: start")
+_fw_ok = check_firmware_and_password(args.GNSS_ID, DB, HTTP)
+logger.info(
+    "check firmware_and_password: done in %.2fs ok=%s",
+    time.monotonic() - _t,
+    bool(_fw_ok),
+)
+if not _fw_ok:
     logger.warning(DB.Address + ":" + str(DB.Port) + " Is down or wrong password")
     DB.flush_status_batch()
     print("ERROR: Down or wrong password")
@@ -3420,220 +3582,58 @@ else:
 OK = True
 Result_String = ""
 
-(Success, Message) = check_firmware(args.GNSS_ID, firmware_Versions, DB, HTTP)
-if not Success:
-    Result_String += Message
-OK = OK and Success
-
-
-(Success, Message) = check_Auth(args.GNSS_ID, DB, HTTP)
-
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-(Success, Message) = check_Password(args.GNSS_ID, DB, HTTP)
-
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-
-(Success, Message) = check_Dyndns(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-OK = OK and Success
-
-
-(Success, Message) = check_Radio(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-OK = OK and Success
-
-
-(Success, Message) = check_Tracking(args.GNSS_ID, DB, HTTP)
-
-if not Success:
-    Result_String += Message
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After Tracking: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-OK = OK and Success
-
-(Success, Message) = check_serial_and_type(args.GNSS_ID, DB, HTTP)
-
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After Serial: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-(Success, Message) = check_UPS(args.GNSS_ID, DB, HTTP)
-
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After UPS: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-(Success, Message) = check_Ref(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-(Success, Message) = check_position_type(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After POSITION: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-(Success, Message) = check_ref_station_name(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-OK = OK and Success
-logger.debug(DB.Address + ":" + str(DB.Port) + " After refStationName: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-
-
-(Success, Message) = check_motion_type(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After MOTION: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-
-(Success, Message) = check_antenna(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After ANTENNA: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-(Success, Message) = check_logging(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-(Success, Message) = check_email(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-(Success, Message) = check_SysLog(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-
-(Success, Message) = check_clock(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-(Success, Message) = check_PDOP(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After PDOP: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-(Success, Message) = check_Elev(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-
-(Success, Message) = check_FTP(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-
-
-# --- BEGIN NTRIP CHECK EXECUTION ---
-(Success, Message) = check_NTRIP(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-logger.debug(DB.Address + ":" + str(DB.Port) + " After NTRIP: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-# --- END NTRIP CHECK EXECUTION ---
-
-(Success, Message) = check_Power(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After POWER: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-get_Temperature(args.GNSS_ID, DB, HTTP)
-
-get_Warranty(args.GNSS_ID, DB, HTTP)
-
-get_SystemName(args.GNSS_ID, DB, HTTP)
-
-(Success, Message) = check_MultipathReject(args.GNSS_ID, DB, HTTP)
-if not Success:
-    Result_String += Message
-
-OK = OK and Success
+def _accumulate(result):
+    global OK, Result_String
+    Success, Message = result[0], result[1] if len(result) > 1 else ""
+    if not Success:
+        Result_String += Message or ""
+    OK = OK and Success
+    return Success, Message
+
+_accumulate(run_check("firmware", check_firmware, args.GNSS_ID, firmware_Versions, DB, HTTP))
+_accumulate(run_check("auth", check_Auth, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("password", check_Password, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("dyndns", check_Dyndns, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("radio", check_Radio, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("tracking", check_Tracking, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("serial_and_type", check_serial_and_type, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("ups", check_UPS, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("ref", check_Ref, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("position_type", check_position_type, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("motion_type", check_motion_type, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("antenna", check_antenna, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("logging", check_logging, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("email", check_email, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("syslog", check_SysLog, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("clock", check_clock, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("pdop", check_PDOP, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("elev", check_Elev, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("ftp", check_FTP, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("ntrip", check_NTRIP, args.GNSS_ID, DB, HTTP))
+_accumulate(run_check("power", check_Power, args.GNSS_ID, DB, HTTP))
+
+run_check("temperature", get_Temperature, args.GNSS_ID, DB, HTTP)
+run_check("warranty", get_Warranty, args.GNSS_ID, DB, HTTP)
+run_check("system_name", get_SystemName, args.GNSS_ID, DB, HTTP)
+
+_accumulate(run_check("multipath_reject", check_MultipathReject, args.GNSS_ID, DB, HTTP))
 
 #(Success, Message) = check_testMode(args.GNSS_ID, DB, HTTP)
-#
-#if not Success:
-#    Result_String += Message
-#logger.debug(DB.Address + ":" + str(DB.Port) + " After TESTMODE: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-#OK = OK and Success
-# pprint(DB.Firmware)
-
 #if DB.Firmware != "EOL":
 #    (Success, Message) = check_errors(args.GNSS_ID, DB, HTTP)
-#
-#    if not Success:
-#        Result_String += Message
-#
-#    logger.debug(DB.Address + ":" + str(DB.Port) + " After Check Errors: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-#
-#    OK = OK and Success
-#
 # (Success, Message) = check_timed(args.GNSS_ID, DB, HTTP)
 
-if not Success:
-    Result_String += Message
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After Timed: " + str(Success) + ":::" + str(OK) + " :: " + Message)
-
-OK = OK and Success
-
-
-
-logger.debug(DB.Address + ":" + str(DB.Port) + " After Check Errors: " + str(Success) + ":::" + str(OK) + " :: " + Message)
+logger.info(
+    "checks complete ok=%s elapsed=%.2fs",
+    OK,
+    time.monotonic() - _run_t0,
+)
 
 if OK:
-    (Success, Message) = check_Uptime(args.GNSS_ID, DB, HTTP)
+    (Success, Message) = run_check("uptime", check_Uptime, args.GNSS_ID, DB, HTTP)
     DB.flush_status_batch()
     if Success:
-        logger.info(DB.Address + ":" + str(DB.Port) + " OK")
+        logger.info(DB.Address + ":" + str(DB.Port) + " OK (%.2fs)", time.monotonic() - _run_t0)
         print("OK : " + DB.Address + ":" + str(DB.Port))
         sys.exit(0)
     else:

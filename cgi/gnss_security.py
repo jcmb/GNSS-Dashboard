@@ -149,6 +149,10 @@ def gnss_use_https_enabled(value):
     return value in (1, True, "1", "true", "True")
 
 
+def gnss_verify_tls_enabled(value):
+    return value in (1, True, "1", "true", "True")
+
+
 def receiver_scheme(use_https):
     return "https" if gnss_use_https_enabled(use_https) else "http"
 
@@ -167,12 +171,13 @@ def receiver_url(address, port, use_https=False, path=""):
 
 
 def ensure_gnss_https_column(conn):
-    try:
-        conn.execute("ALTER TABLE GNSS ADD COLUMN UseHTTPS BOOLEAN")
-        conn.commit()
-    except Exception as err:
-        if "duplicate column name" not in str(err).lower():
-            raise
+    for col in ("UseHTTPS", "VerifyTLS"):
+        try:
+            conn.execute("ALTER TABLE GNSS ADD COLUMN {} BOOLEAN".format(col))
+            conn.commit()
+        except Exception as err:
+            if "duplicate column name" not in str(err).lower():
+                raise
 
 
 def sanitize_upload_filename(name):

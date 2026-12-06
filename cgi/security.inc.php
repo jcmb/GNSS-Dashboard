@@ -68,6 +68,10 @@ function gnss_use_https_enabled($value) {
    return !empty($value) && (string)$value !== "0";
 }
 
+function gnss_verify_tls_enabled($value) {
+   return !empty($value) && (string)$value !== "0";
+}
+
 function gnss_receiver_url($address, $port, $use_https = false) {
    if ($address === null || $address === "") {
       return "";
